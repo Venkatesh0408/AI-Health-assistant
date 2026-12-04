@@ -170,7 +170,8 @@ class TestConciseStructuredAIFormat:
         assert res.is_fallback is False
         assert res.model == "gemini-3.5-flash-lite"
         call_kwargs = fake_client.interactions.create.call_args.kwargs
-        assert call_kwargs["generation_config"]["max_output_tokens"] == 750
+        assert call_kwargs["generation_config"]["max_output_tokens"] == 850
+        assert call_kwargs["generation_config"]["temperature"] == 0.2
         for heading in (
             "Understanding Your Concern",
             "Why This Happened",
@@ -192,5 +193,110 @@ class TestConciseStructuredAIFormat:
             "Solution & Next Steps",
             "Terms, Conditions & Medical Disclaimer",
             "Terms & Conditions",
+            "Most Likely",
+            "Serious Causes Not to Miss",
+            "100% diagnostic certainty",
         ):
             assert required in HEALTH_ASSISTANT_SYSTEM_PROMPT
+
+
+class TestClinicalTriageAndVitals:
+    def test_process_query_injects_vitals_allergies_and_comorbidity_triage(self) -> None:
+        from app.services.health_query_engine import HealthQueryEngine
+
+        fake_ai = MagicMock()
+        fake_ai.generate_health_response.return_value = AIResponse(
+            text="### Understanding Your Concern\nNoted.\n\n### Terms, Conditions & Medical Disclaimer\nNot a medical diagnosis.",
+            interaction_id="inter_triage_1",
+            model="gemini-3.5-flash-lite",
+        )
+        fake_ai.parse_structured_sections.return_value = {}
+        engine = HealthQueryEngine(ai_service=fake_ai)
+
+        profile = {
+            "date_of_birth": "1957-05-01",
+            "gender": "female",
+            "medical_conditions": ["Type 2 diabetes"],
+            "allergies": ["Penicillin"],
+        }
+        records = [
+            {
+                "record_type": "vital_signs",
+                "recorded_at": "2026-12-04T09:00:00Z",
+                "data": {"blood_pressure": "184/116", "spo2": 91, "temperature_f": 102.2},
+            },
+            {
+                "record_type": "medication",
+                "recorded_at": "2026-12-04T08:00:00Z",
+                "data": {"name": "Metformin"},
+            },
+        ]
+
+        res = engine.process_query(
+            user_message="I have right flank pain and burning urination since yesterday.",
+            user_profile=profile,
+            health_records=records,
+        )
+
+        assert "flank pain" in res.detected_symptoms
+        assert "burning urination" in res.detected_symptoms
+        sent_prompt = fake_ai.generate_health_response.call_args.kwargs["prompt"]
+        assert "184/116" in sent_prompt
+        assert "SpO2 91%" in sent_prompt
+        assert "102.2°F" in sent_prompt
+        assert "Older adult" in sent_prompt
+        assert "Comorbidity risk (diabetes)" in sent_prompt
+        assert "Penicillin" in sent_prompt
+        assert "Metformin" in sent_prompt
+
+    def test_chat_endpoint_passes_records_and_survives_record_lookup_failure(
+        self, authed_client: TestClient
+    ) -> None:
+        now = datetime.now(timezone.utc).isoformat()
+        conv_row = {
+            "id": "44444444-4444-4444-4444-444444444444",
+            "user_id": TEST_USER_ID,
+            "title": "New Health Consultation",
+            "status": "active",
+            "created_at": now,
+            "updated_at": now,
+        }
+        fake_ai = AIResponse(
+            text="### Understanding Your Concern\nRest.\n\n### Terms, Conditions & Medical Disclaimer\nNot a medical diagnosis.",
+            interaction_id="inter_rec_1",
+        )
+        engine = __import__(
+            "app.services.health_query_engine", fromlist=["health_query_engine"]
+        ).health_query_engine
+
+        def fake_add(user_id, conversation_id, role, content, metadata=None, image_url=None):
+            return {
+                "id": f"m-{role}",
+                "conversation_id": conversation_id,
+                "role": role,
+                "content": content,
+                "metadata": metadata or {},
+                "image_url": image_url,
+                "created_at": now,
+            }
+
+        # Verify resilient fallback when list_health_records raises SupabaseServiceError
+        with (
+            patch("app.routers.chat.supabase_service.get_conversation", return_value=conv_row),
+            patch("app.routers.chat.supabase_service.get_conversation_messages", return_value=[]),
+            patch("app.routers.chat.supabase_service.get_user_profile", return_value=None),
+            patch(
+                "app.routers.chat.supabase_service.list_health_records",
+                side_effect=SupabaseServiceError("temp unavailable", status_code=503),
+            ),
+            patch("app.routers.chat.supabase_service.add_message", side_effect=fake_add),
+            patch("app.routers.chat.supabase_service.update_conversation_timestamp"),
+            patch.object(engine._ai, "generate_health_response", return_value=fake_ai),
+        ):
+            resp = authed_client.post(
+                f"/api/chat/conversations/{conv_row['id']}/messages",
+                json={"content": "Mild acid reflux after dinner for 1 day."},
+            )
+
+        assert resp.status_code == 201
+        assert "heartburn" in resp.json()["metadata"]["detected_symptoms"]

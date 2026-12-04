@@ -39,17 +39,23 @@ def build_language_instruction(language: Optional[str]) -> str:
         f"Include a clear medical disclaimer translated into {lang_name} at the end."
     )
 
-HEALTH_QUERY_TEMPLATE = """{profile_block}{history_block}{context_notes}
+HEALTH_QUERY_TEMPLATE = """{profile_block}{records_block}{triage_block}{history_block}{context_notes}
 User's current health question:
 \"\"\"{user_message}\"\"\"
 
-First show clearly that you understand the user's request, then keep your entire answer brief (~150-220 words total) and scannable under these headings: Understanding Your Concern, Why This Happened, Possible Causes, What Happens If Neglected, Solution & Next Steps, and Terms, Conditions & Medical Disclaimer. Always use uncertainty language and never provide a medical diagnosis or specific medication dosages."""
+Act with careful, evidence-based clinical reasoning calibrated to the user's age, known conditions, allergies, medications, and logged vitals above:
+1. First confirm clearly that you understand their concern (and ask 1-2 targeted OLDCARTS clarifying questions such as onset, severity 1-10, location, or associated symptoms if critical context is missing).
+2. Keep the entire reply crisp and scannable (~170-240 words total) under ONLY these exact headings: Understanding Your Concern, Why This Happened, Possible Causes, What Happens If Neglected, Solution & Next Steps, and Terms, Conditions & Medical Disclaimer.
+3. Under Possible Causes, briefly distinguish **Most Likely Causes** from **Serious Causes Not to Miss**, and note what vital sign, exam, or test a clinician checks to confirm (never claim 100% certainty over chat).
+4. Under Solution & Next Steps, give safe supportive care screened for allergies/conditions, state a clear urgency timeframe (emergency 112/108 vs same-day urgent vs 24-48h doctor visit), and never prescribe medications or dosages."""
 
-FOLLOWUP_QUERY_TEMPLATE = """{profile_block}{history_block}{context_notes}
+FOLLOWUP_QUERY_TEMPLATE = """{profile_block}{records_block}{triage_block}{history_block}{context_notes}
 The user shared a brief or general concern:
 \"\"\"{user_message}\"\"\"
 
-First confirm clearly that you understand their request (with at most 1-2 short clarifying questions in Understanding Your Concern), then give a concise response (~150-220 words total) covering Why This Happened, Possible Causes, What Happens If Neglected, Solution & Next Steps, and Terms, Conditions & Medical Disclaimer without long paragraphs."""
+Act with careful, evidence-based clinical reasoning calibrated to any known age, conditions, allergies, medications, and logged vitals above:
+1. Under Understanding Your Concern, warmly confirm their request AND ask 1-2 high-yield OLDCARTS clinical clarifying questions (e.g., exact duration, pain severity 1-10, fever/associated symptoms) needed to narrow possibilities safely.
+2. Keep the entire reply concise (~170-240 words total) covering Why This Happened, Possible Causes (Most Likely vs. Serious Not to Miss + typical doctor check/test), What Happens If Neglected, Solution & Next Steps (with clear care timeframe), and Terms, Conditions & Medical Disclaimer."""
 
 IMAGE_ANALYSIS_TEMPLATE = """{profile_block}The user uploaded a health-related image and asked:
 \"\"\"{question}\"\"\"
@@ -96,6 +102,37 @@ def _calculate_age(dob_value: Any) -> Optional[int]:
     return age if 0 <= age <= 130 else None
 
 
+calculate_age = _calculate_age
+
+
+def _format_health_records_lines(
+    records: Optional[list[dict[str, Any]]],
+    max_records: int,
+) -> list[str]:
+    """Serialize sanitized recent health records into compact clinical lines."""
+    if not records:
+        return []
+    lines: list[str] = []
+    for rec in records[:max_records]:
+        if not isinstance(rec, dict):
+            continue
+        rec_type = sanitize_text(str(rec.get("record_type", "note")), max_length=40)
+        recorded_at = str(rec.get("recorded_at", ""))[:19]
+        data = rec.get("data") or {}
+        if isinstance(data, dict):
+            pairs = [
+                f"{sanitize_text(str(k), max_length=40)}: {sanitize_text(str(v), max_length=120)}"
+                for k, v in list(data.items())[:10]
+                if v is not None and str(v).strip()
+            ]
+            data_str = "; ".join(pairs)
+        else:
+            data_str = sanitize_text(str(data), max_length=200)
+        if data_str:
+            lines.append(f"- [{recorded_at}] ({rec_type}) {data_str}")
+    return lines
+
+
 class PromptBuilder:
     """Builds sanitized, context-aware prompts for different health AI workflows."""
 
@@ -134,6 +171,38 @@ class PromptBuilder:
 
         return "User background context (self-reported):\n- " + "\n- ".join(parts) + "\n\n"
 
+    def build_records_context(
+        self,
+        health_records: Optional[list[dict[str, Any]]],
+        max_records: int = 8,
+    ) -> str:
+        """Build a bounded clinical summary of recent logged vitals, medications, and symptoms."""
+        lines = _format_health_records_lines(health_records, max_records=max_records)
+        if not lines:
+            return ""
+        return (
+            "Recent logged vitals, medications & health records:\n"
+            + "\n".join(lines)
+            + "\n\n"
+        )
+
+    def build_triage_context(self, triage_notes: Optional[list[str]]) -> str:
+        """Format deterministic clinical risk and vital-threshold alerts for AI guidance."""
+        if not triage_notes:
+            return ""
+        clean_notes = [
+            sanitize_text(str(note), max_length=240)
+            for note in triage_notes[:10]
+            if str(note).strip()
+        ]
+        if not clean_notes:
+            return ""
+        return (
+            "Clinical risk & triage notes (must be considered carefully):\n- "
+            + "\n- ".join(clean_notes)
+            + "\n\n"
+        )
+
     def build_history_context(
         self,
         history: Optional[list[dict[str, Any]]],
@@ -168,10 +237,14 @@ class PromptBuilder:
         needs_followup: bool = False,
         has_previous_interaction: bool = False,
         language: Optional[str] = "en",
+        health_records: Optional[list[dict[str, Any]]] = None,
+        clinical_triage_notes: Optional[list[str]] = None,
     ) -> str:
         """Build the prompt for a health chat turn."""
         clean_message = sanitize_text(user_message, max_length=4000)
         profile_block = self.build_profile_context(user_profile)
+        records_block = self.build_records_context(health_records)
+        triage_block = self.build_triage_context(clinical_triage_notes)
         # When continuing an Interactions API thread via previous_interaction_id,
         # keep history minimal to avoid redundant token usage.
         history_block = (
@@ -182,7 +255,7 @@ class PromptBuilder:
 
         context_notes = ""
         if detected_symptoms:
-            clean_symptoms = [sanitize_text(s, max_length=60) for s in detected_symptoms[:10]]
+            clean_symptoms = [sanitize_text(s, max_length=60) for s in detected_symptoms[:12]]
             context_notes = f"Symptoms mentioned so far: {', '.join(clean_symptoms)}\n\n"
 
         lang_instruction = build_language_instruction(language)
@@ -192,6 +265,8 @@ class PromptBuilder:
         template = FOLLOWUP_QUERY_TEMPLATE if needs_followup else HEALTH_QUERY_TEMPLATE
         return template.format(
             profile_block=profile_block,
+            records_block=records_block,
+            triage_block=triage_block,
             history_block=history_block,
             context_notes=context_notes,
             user_message=clean_message,
@@ -217,21 +292,7 @@ class PromptBuilder:
     ) -> str:
         """Build the prompt for summarizing recent user health records."""
         profile_block = self.build_profile_context(user_profile)
-        lines: list[str] = []
-        for rec in records[:30]:
-            rec_type = sanitize_text(str(rec.get("record_type", "note")), max_length=40)
-            recorded_at = str(rec.get("recorded_at", ""))[:19]
-            data = rec.get("data") or {}
-            if isinstance(data, dict):
-                pairs = [
-                    f"{sanitize_text(str(k), max_length=40)}: {sanitize_text(str(v), max_length=120)}"
-                    for k, v in list(data.items())[:10]
-                ]
-                data_str = "; ".join(pairs)
-            else:
-                data_str = sanitize_text(str(data), max_length=200)
-            lines.append(f"- [{recorded_at}] ({rec_type}) {data_str}")
-
+        lines = _format_health_records_lines(records, max_records=30)
         records_block = "\n".join(lines) if lines else "No recent records available."
         return HEALTH_SUMMARY_TEMPLATE.format(
             profile_block=profile_block,

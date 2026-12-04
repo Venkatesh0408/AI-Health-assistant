@@ -130,6 +130,17 @@ async def send_message(
             user_id=current_user.user_id, conversation_id=conversation_id
         )
         user_profile = supabase_service.get_user_profile(current_user.user_id)
+        health_records: list[dict] = []
+        try:
+            health_records = supabase_service.list_health_records(
+                user_id=current_user.user_id,
+                limit=8,
+            )
+        except SupabaseServiceError as exc:
+            logger.warning(
+                "Optional health_records lookup skipped during chat: %s",
+                exc.message,
+            )
 
         logger.info(
             "Processing chat message for conversation_id=%s payload=%s",
@@ -169,6 +180,7 @@ async def send_message(
             user_message=payload.content,
             conversation_history=history,
             user_profile=user_profile,
+            health_records=health_records,
             image_url=payload.image_url,
             language=payload.language or "en",
         )

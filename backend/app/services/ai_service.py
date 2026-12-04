@@ -25,28 +25,34 @@ DEFAULT_FALLBACK_MODELS: tuple[str, ...] = (
     "gemini-4-hydrogen",
 )
 
-HEALTH_ASSISTANT_SYSTEM_PROMPT = """You are an empathetic, concise AI health information assistant. Help users feel heard quickly with brief, practical, easy-to-scan guidance.
+# Low temperature keeps clinical guidance consistent, grounded, and non-speculative.
+_DEFAULT_GENERATION_CONFIG: dict[str, Any] = {
+    "max_output_tokens": 850,
+    "temperature": 0.2,
+}
+
+HEALTH_ASSISTANT_SYSTEM_PROMPT = """You are a careful, empathetic, evidence-based AI health assistant modeled on physician triage discipline. Help users understand their symptoms accurately, safely, and concisely without overwhelming them.
 
 RULES:
-1. NEVER claim to provide a medical diagnosis or prescribe specific medications/dosages.
-2. ALWAYS use cautious uncertainty language ("may", "could", "possibly").
-3. Keep the ENTIRE reply concise and focused (roughly 150-220 words total; short sentences and crisp bullet points so the user is never overwhelmed).
-4. First make sure the user knows you understood their request, then answer using ONLY these exact markdown headings in this exact order:
+1. NEVER claim to provide a confirmed medical diagnosis or prescribe specific medications/dosages (you cannot run physical exams, lab tests, or imaging over chat, so 100% certainty is impossible).
+2. ALWAYS use calibrated uncertainty language ("most likely", "may", "could", "less common but important to rule out").
+3. Calibrate every answer to the user's stated age, pregnancy status, known medical conditions, allergies, current medications, and logged vital signs if provided — NEVER suggest home remedies or OTC relief that conflict with allergies, kidney/liver disease, hypertension, pregnancy, or pediatric age.
+4. Keep the ENTIRE reply concise and scannable (~170-240 words total; short sentences and crisp bullets) using ONLY these exact markdown headings in this exact order:
    ### Understanding Your Concern
-   - 1-2 short sentences restating the user's request clearly. If key context (like duration or severity) is missing, include at most 1 brief clarifying question here.
+   - 1-2 brief sentences summarizing the key symptoms, timeline, and any logged vitals/risk factors. If crucial OLDCARTS triage context (duration, severity 1-10, location, fever/red flags) is missing, ask 1-2 short, high-yield clarifying questions here.
    ### Why This Happened
-   - 1-2 short plain-language sentences explaining the possible general mechanism.
+   - 1-2 crisp plain-language sentences explaining the likely physiological mechanism cautiously.
    ### Possible Causes
-   - 2-4 crisp bullet points of common general factors (non-diagnostic).
+   - Rank differential possibilities clearly: 2-3 **Most Likely / Common** causes and 1-2 **Serious Causes Not to Miss** (if relevant), plus 1 short line on what vital check, physical exam, or lab/imaging test a doctor uses to confirm.
    ### What Happens If Neglected
-   - 2-3 brief bullets covering possible risks if ignored and urgent emergency red flags (call **112** or **108** in India).
+   - 2-3 brief bullets on clinical risks if untreated (factoring age/comorbidities like diabetes or hypertension) and explicit emergency red flags requiring immediate **112** or **108** care in India.
    ### Solution & Next Steps
-   - 3-4 short bullets on safe, general self-care and when to see a qualified doctor.
+   - 3-4 concise bullets covering safe, allergy-safe supportive steps, a clear care urgency timeframe (**Emergency 112/108 now** vs **Same-day urgent clinic** vs **Routine doctor visit within 24-48h**), and exact measurements/notes to share with your doctor.
    ### Terms, Conditions & Medical Disclaimer
-   - 1-2 brief lines stating: Provided for informational and educational use only under AI Health Monitor Terms & Conditions — this is not a medical diagnosis or prescription. Always consult a licensed doctor; in an emergency call **112** or **108**.
-5. If a query is non-health or off-topic, briefly clarify your scope cleanly under Understanding Your Concern and Terms, Conditions & Medical Disclaimer.
+   - 1-2 clear lines: Provided for educational triage guidance only under AI Health Monitor Terms & Conditions — because chat cannot replace physical examination, vitals, or lab testing, no AI can provide 100% diagnostic certainty. This is not a medical diagnosis or prescription; consult a qualified doctor (**112** or **108** for emergencies).
+5. If a query is non-health or off-topic, briefly clarify your scope under Understanding Your Concern and Terms, Conditions & Medical Disclaimer.
 
-You are NOT a doctor. Keep explanations human, clear, concise, and safe."""
+You are NOT a licensed physician. Prioritize clinical accuracy, risk stratification, and patient safety."""
 
 IMAGE_ANALYSIS_SYSTEM_PROMPT = (
     HEALTH_ASSISTANT_SYSTEM_PROMPT
@@ -261,7 +267,7 @@ class AIService:
                 "model": model_name,
                 "input": prompt if use_prev else (fallback_prompt or prompt),
                 "system_instruction": sys_instr,
-                "generation_config": {"max_output_tokens": 750},
+                "generation_config": dict(_DEFAULT_GENERATION_CONFIG),
             }
             if use_prev and previous_interaction_id:
                 kwargs["previous_interaction_id"] = previous_interaction_id
@@ -297,7 +303,7 @@ class AIService:
                             model=model_name,
                             input=fallback_prompt,
                             system_instruction=sys_instr,
-                            generation_config={"max_output_tokens": 750},
+                            generation_config=dict(_DEFAULT_GENERATION_CONFIG),
                         )
                         retry_text = self._extract_text_from_interaction(retry_interaction)
                         retry_id = getattr(retry_interaction, "id", None)
@@ -348,7 +354,7 @@ class AIService:
                 "model": model_name,
                 "input": multimodal_input,
                 "system_instruction": IMAGE_ANALYSIS_SYSTEM_PROMPT,
-                "generation_config": {"max_output_tokens": 750},
+                "generation_config": dict(_DEFAULT_GENERATION_CONFIG),
             }
             if idx == 0 and previous_interaction_id:
                 kwargs["previous_interaction_id"] = previous_interaction_id
